@@ -3,11 +3,13 @@ import {
   Bell,
   BellOff,
   Calendar,
+  Copy,
   Download,
   LogOut,
   RefreshCw,
   Send,
   ShieldCheck,
+  Smartphone,
   Upload,
   UserCircle2,
   AlertTriangle,
@@ -25,10 +27,12 @@ import {
   validateBackupPayload,
 } from "../../features/backup/backupService";
 import {
+  getCalendarFeedUrls,
   loadStoredSessionSync,
   logoutAccount,
   pullUserEventsFromServer,
   pushUserEventsToServer,
+  type CalendarFeedUrls,
 } from "../../features/auth/authService";
 import {
   disablePushNotifications,
@@ -64,6 +68,8 @@ export function SettingsPage() {
   });
   const [pushBusy, setPushBusy] = useState(false);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [feedUrls, setFeedUrls] = useState<CalendarFeedUrls | null>(null);
+  const [feedBusy, setFeedBusy] = useState(false);
 
   const reloadPushConfig = async () => {
     const cfg = await getPushConfig();
@@ -91,6 +97,49 @@ export function SettingsPage() {
       });
     } finally {
       setAccountBusy(false);
+    }
+  };
+
+  const handleSubscribeLockScreenWidget = async () => {
+    setStatusMessage(null);
+    setFeedBusy(true);
+    try {
+      await pushUserEventsToServer().catch(() => {});
+      const urls = feedUrls ?? (await getCalendarFeedUrls());
+      setFeedUrls(urls);
+      window.location.href = urls.webcalUrl;
+      setStatusMessage({
+        type: "ok",
+        text: "Đang mở Apple Calendar để đăng ký lịch tự động cho Tiện ích Màn hình khóa.",
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Không lấy được link lịch tự động.",
+      });
+    } finally {
+      setFeedBusy(false);
+    }
+  };
+
+  const handleCopyFeedUrl = async () => {
+    setStatusMessage(null);
+    setFeedBusy(true);
+    try {
+      const urls = feedUrls ?? (await getCalendarFeedUrls());
+      setFeedUrls(urls);
+      await navigator.clipboard.writeText(urls.webcalUrl);
+      setStatusMessage({
+        type: "ok",
+        text: "Đã sao chép link webcal:// của riêng bạn.",
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Không thể sao chép link.",
+      });
+    } finally {
+      setFeedBusy(false);
     }
   };
 
@@ -313,6 +362,60 @@ export function SettingsPage() {
               Đăng xuất
             </button>
           </div>
+        </section>
+      )}
+
+      {/* 0b. iPhone Lock Screen Widget (Native Calendar Subscribed Feed) */}
+      {session && (
+        <section className="bg-white rounded-2xl p-4 border border-[#26382F]/10 space-y-3">
+          <div className="flex items-center gap-2">
+            <Smartphone className="w-5 h-5 text-[#26382F]" />
+            <h3 className="font-semibold text-sm text-[#26382F]">
+              Tiện ích Màn hình khóa iPhone (Widget)
+            </h3>
+          </div>
+
+          <p className="text-[11px] text-[#1E2B24]/70 leading-relaxed">
+            Hiển thị <strong>sự kiện âm lịch sắp tới</strong> trực tiếp trên màn hình khóa
+            giống tiện ích Thời tiết — không cần cài app ngoài, không cần mở Face ID, tự
+            động cập nhật khi bạn thêm/sửa sự kiện.
+          </p>
+
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={handleSubscribeLockScreenWidget}
+              disabled={feedBusy}
+              className="flex-1 py-2.5 px-3 rounded-xl bg-[#26382F] text-[#F7F5EF] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              <Calendar className="w-4 h-4" />
+              {feedBusy ? "Đang tạo link..." : "Đăng ký lịch cho Widget"}
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyFeedUrl}
+              disabled={feedBusy}
+              title="Sao chép link webcal://"
+              className="px-3 py-2.5 rounded-xl bg-[#F7F5EF] border border-[#26382F]/20 text-[#26382F] text-xs font-semibold flex items-center justify-center"
+            >
+              <Copy className="w-4 h-4" />
+            </button>
+          </div>
+
+          <ol className="text-[11px] text-[#1E2B24]/70 space-y-1 list-decimal list-inside bg-[#F7F5EF] rounded-xl p-2.5">
+            <li>
+              Bấm <strong>Đăng ký lịch cho Widget</strong> ở trên → chọn{" "}
+              <strong>Đăng ký (Subscribe)</strong> trên iPhone.
+            </li>
+            <li>
+              Nhấn giữ <strong>Màn hình khóa</strong> → <strong>Tùy chỉnh</strong> → chọn{" "}
+              <strong>Màn hình khóa</strong> → bấm khung tiện ích.
+            </li>
+            <li>
+              Chọn <strong>Lịch (Calendar) → Sự kiện tiếp theo</strong> (đặt cạnh tiện ích
+              Thời tiết).
+            </li>
+          </ol>
         </section>
       )}
 

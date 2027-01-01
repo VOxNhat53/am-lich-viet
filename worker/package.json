@@ -7,7 +7,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/__tests__/validation.test.ts src/__tests__/auth.test.ts"
+    "test": "node --test src/__tests__/validation.test.ts src/__tests__/auth.test.ts src/__tests__/lunarIcs.test.ts"
   },
   "dependencies": {
     "@block65/webcrypto-web-push": "^2.0.0"

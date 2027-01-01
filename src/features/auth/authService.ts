@@ -184,6 +184,35 @@ export async function loginAccount(
   return session;
 }
 
+export interface CalendarFeedUrls {
+  feedToken: string;
+  httpsUrl: string;
+  webcalUrl: string;
+  widgetJsonUrl: string;
+}
+
+export async function getCalendarFeedUrls(): Promise<CalendarFeedUrls> {
+  const session = loadStoredSessionSync();
+  if (!session) {
+    throw new Error("Vui lòng đăng nhập để lấy link lịch tự động.");
+  }
+  const res = await fetch(`${getApiBaseUrl()}/api/calendar/feed-url`, {
+    headers: { Authorization: `Bearer ${session.token}` },
+  });
+  const data = (await res.json().catch(() => ({}))) as Partial<CalendarFeedUrls> & {
+    error?: string;
+  };
+  if (!res.ok || !data.webcalUrl || !data.httpsUrl || !data.feedToken || !data.widgetJsonUrl) {
+    throw new Error(data.error || "Không thể lấy link lịch tự động.");
+  }
+  return {
+    feedToken: data.feedToken,
+    httpsUrl: data.httpsUrl,
+    webcalUrl: data.webcalUrl,
+    widgetJsonUrl: data.widgetJsonUrl,
+  };
+}
+
 export async function logoutAccount(): Promise<void> {
   const session = loadStoredSessionSync();
   if (session) {

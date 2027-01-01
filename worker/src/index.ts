@@ -13,6 +13,11 @@ import {
   validatePassword,
   verifyPassword,
 } from "./auth.ts";
+import {
+  buildSubscribedIcsFeed,
+  buildWidgetJson,
+  type StoredEvent,
+} from "./lunarIcs.ts";
 
 export interface Env {
   DB: D1Database;
@@ -158,6 +163,83 @@ export default {
       });
     }
 
+    // 1b. Public by secret feedToken: Live Subscribed ICS Feed for iPhone Lock Screen Calendar Widget
+    const icsMatch = url.pathname.match(/^\/api\/calendar\/([A-Za-z0-9_-]{16,64})\.ics$/);
+    if (request.method === "GET" && icsMatch) {
+      const feedToken = icsMatch[1];
+      const user = await env.DB.prepare(
+        "SELECT id, username FROM users WHERE feed_token = ?"
+      )
+        .bind(feedToken)
+        .first<{ id: string; username: string }>();
+
+      if (!user) {
+        return new Response("Calendar feed not found", { status: 404 });
+      }
+
+      const { results } = await env.DB.prepare(
+        "SELECT data_json FROM user_events WHERE user_id = ?"
+      )
+        .bind(user.id)
+        .all<{ data_json: string }>();
+
+      const events: StoredEvent[] = (results || [])
+        .map((r) => {
+          try {
+            return JSON.parse(r.data_json) as StoredEvent;
+          } catch {
+            return null;
+          }
+        })
+        .filter((e): e is StoredEvent => e !== null);
+
+      const ics = buildSubscribedIcsFeed(user.username, events);
+      return new Response(ics, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/calendar; charset=utf-8",
+          "Content-Disposition": 'inline; filename="am-lich-viet.ics"',
+          "Cache-Control": "public, max-age=900",
+        },
+      });
+    }
+
+    // 1c. Public by secret feedToken: Compact JSON for custom iPhone Lock Screen Widget (Scriptable)
+    const widgetMatch = url.pathname.match(/^\/api\/widget\/([A-Za-z0-9_-]{16,64})\.json$/);
+    if (request.method === "GET" && widgetMatch) {
+      const feedToken = widgetMatch[1];
+      const user = await env.DB.prepare(
+        "SELECT id, username FROM users WHERE feed_token = ?"
+      )
+        .bind(feedToken)
+        .first<{ id: string; username: string }>();
+
+      if (!user) {
+        return jsonResponse({ error: "Not found" }, 404, cors);
+      }
+
+      const { results } = await env.DB.prepare(
+        "SELECT data_json FROM user_events WHERE user_id = ?"
+      )
+        .bind(user.id)
+        .all<{ data_json: string }>();
+
+      const events: StoredEvent[] = (results || [])
+        .map((r) => {
+          try {
+            return JSON.parse(r.data_json) as StoredEvent;
+          } catch {
+            return null;
+          }
+        })
+        .filter((e): e is StoredEvent => e !== null);
+
+      return jsonResponse(buildWidgetJson(user.username, events), 200, {
+        ...cors,
+        "Cache-Control": "public, max-age=300",
+      });
+    }
+
     // 2. Auth: Register new user account (returns permanent session token)
     if (request.method === "POST" && url.pathname === "/api/auth/register") {
       let body: Record<string, unknown>;
@@ -268,6 +350,35 @@ export default {
           .run();
       }
       return jsonResponse({ ok: true }, 200, cors);
+    }
+
+    // 5b. Calendar Feed URL (lazy-creates per-user secret feed_token for iPhone Lock Screen Widget)
+    if (request.method === "GET" && url.pathname === "/api/calendar/feed-url") {
+      if (!session) return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      const userRow = await env.DB.prepare("SELECT feed_token FROM users WHERE id = ?")
+        .bind(session.userId)
+        .first<{ feed_token: string | null }>();
+
+      let feedToken = userRow?.feed_token;
+      if (!feedToken) {
+        feedToken = generateSessionToken().slice(0, 32);
+        await env.DB.prepare("UPDATE users SET feed_token = ? WHERE id = ?")
+          .bind(feedToken, session.userId)
+          .run();
+      }
+
+      const host = url.host;
+      return jsonResponse(
+        {
+          ok: true,
+          feedToken,
+          httpsUrl: `https://${host}/api/calendar/${feedToken}.ics`,
+          webcalUrl: `webcal://${host}/api/calendar/${feedToken}.ics`,
+          widgetJsonUrl: `https://${host}/api/widget/${feedToken}.json`,
+        },
+        200,
+        cors
+      );
     }
 
     // 6. Per-user Events: GET all events for logged-in user
