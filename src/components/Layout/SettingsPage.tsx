@@ -4,10 +4,12 @@ import {
   BellOff,
   Calendar,
   Download,
+  LogOut,
   RefreshCw,
   Send,
   ShieldCheck,
   Upload,
+  UserCircle2,
   AlertTriangle,
 } from "lucide-react";
 import { useEvents } from "../../hooks/useEvents";
@@ -23,6 +25,12 @@ import {
   validateBackupPayload,
 } from "../../features/backup/backupService";
 import {
+  loadStoredSessionSync,
+  logoutAccount,
+  pullUserEventsFromServer,
+  pushUserEventsToServer,
+} from "../../features/auth/authService";
+import {
   disablePushNotifications,
   enablePushNotifications,
   getPushConfig,
@@ -35,6 +43,7 @@ import {
 export function SettingsPage() {
   const { events } = useEvents();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const session = loadStoredSessionSync();
 
   const [icsMode, setIcsMode] = useState<IcsExportMode>("all");
   const [icsYears, setIcsYears] = useState<number>(2);
@@ -46,7 +55,7 @@ export function SettingsPage() {
   } | null>(null);
 
   const [pushCfg, setPushCfg] = useState<PushConfigState>({
-    apiUrl: (import.meta.env.VITE_PUSH_API_URL as string | undefined) ?? "",
+    apiUrl: "",
     pairingToken: "",
     subscriptionId: "",
     enabled: false,
@@ -54,6 +63,7 @@ export function SettingsPage() {
     lastSyncedAt: "",
   });
   const [pushBusy, setPushBusy] = useState(false);
+  const [accountBusy, setAccountBusy] = useState(false);
 
   const reloadPushConfig = async () => {
     const cfg = await getPushConfig();
@@ -63,6 +73,43 @@ export function SettingsPage() {
   useEffect(() => {
     void reloadPushConfig();
   }, []);
+
+  const handleSyncAccountNow = async () => {
+    setStatusMessage(null);
+    setAccountBusy(true);
+    try {
+      await pushUserEventsToServer();
+      const count = await pullUserEventsFromServer();
+      setStatusMessage({
+        type: "ok",
+        text: `Đã đồng bộ thành công ${count} sự kiện của tài khoản @${session?.user.username}.`,
+      });
+    } catch {
+      setStatusMessage({
+        type: "error",
+        text: "Không thể đồng bộ lúc này. Dữ liệu vẫn an toàn trên thiết bị.",
+      });
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (
+      !window.confirm(
+        "Bạn có chắc muốn đăng xuất? Phiên đăng nhập hiện tại sẽ kết thúc và bạn có thể đăng nhập tài khoản khác."
+      )
+    ) {
+      return;
+    }
+    setAccountBusy(true);
+    try {
+      await disablePushNotifications().catch(() => {});
+      await logoutAccount();
+    } finally {
+      setAccountBusy(false);
+    }
+  };
 
   const handleExportIcs = () => {
     setStatusMessage(null);
@@ -142,10 +189,7 @@ export function SettingsPage() {
     setStatusMessage(null);
     setPushBusy(true);
     try {
-      const { syncedCount } = await enablePushNotifications(
-        pushCfg.apiUrl,
-        pushCfg.pairingToken
-      );
+      const { syncedCount } = await enablePushNotifications(pushCfg.apiUrl);
       await reloadPushConfig();
       setStatusMessage({
         type: "ok",
@@ -218,7 +262,7 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-4">
-      <h2 className="text-lg font-bold text-[#26382F]">Cài đặt & Dữ liệu</h2>
+      <h2 className="text-lg font-bold text-[#26382F]">Cài đặt & Tài khoản</h2>
 
       {statusMessage && (
         <div
@@ -230,6 +274,46 @@ export function SettingsPage() {
         >
           {statusMessage.text}
         </div>
+      )}
+
+      {/* 0. Account & Permanent Session */}
+      {session && (
+        <section className="bg-white rounded-2xl p-4 border border-[#26382F]/10 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <UserCircle2 className="w-8 h-8 text-[#26382F]" />
+              <div>
+                <h3 className="font-bold text-sm text-[#26382F]">
+                  @{session.user.username}
+                </h3>
+                <p className="text-[11px] text-[#1E2B24]/60">
+                  Phiên đăng nhập vĩnh viễn · Không tự đăng xuất
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={handleSyncAccountNow}
+              disabled={accountBusy}
+              className="py-2 rounded-xl bg-[#F7F5EF] border border-[#26382F]/20 text-[#26382F] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Đồng bộ lịch
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={accountBusy}
+              className="py-2 rounded-xl text-[#B83B2A] bg-[#B83B2A]/8 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Đăng xuất
+            </button>
+          </div>
+        </section>
       )}
 
       {/* 1. Web Push (Cloudflare Worker + D1) */}
@@ -253,41 +337,9 @@ export function SettingsPage() {
         </div>
 
         <p className="text-[11px] text-[#1E2B24]/65 leading-relaxed">
-          Chỉ gửi mã sự kiện ngẫu nhiên và thời điểm nhắc (12 tháng tới) lên Cloudflare.
-          Tên người, ngày giỗ và ghi chú riêng tư luôn giữ cục bộ trên thiết bị.
+          Tự động xác thực theo tài khoản <strong>@{session?.user.username}</strong> —
+          chỉ gửi mã sự kiện và thời điểm nhắc (12 tháng tới) cho riêng bạn.
         </p>
-
-        <div className="space-y-2 text-xs">
-          <div>
-            <label className="block font-medium text-[#1E2B24]/70 mb-1">
-              Cloudflare Worker URL
-            </label>
-            <input
-              type="url"
-              value={pushCfg.apiUrl}
-              onChange={(e) => setPushCfg((p) => ({ ...p, apiUrl: e.target.value }))}
-              placeholder="https://am-lich-viet-push.<subdomain>.workers.dev"
-              disabled={pushCfg.enabled || pushBusy}
-              className="w-full rounded-xl bg-[#F7F5EF] border border-[#26382F]/15 px-3 py-2 disabled:opacity-60"
-            />
-          </div>
-
-          <div>
-            <label className="block font-medium text-[#1E2B24]/70 mb-1">
-              Token ghép nối (PAIRING_TOKEN)
-            </label>
-            <input
-              type="password"
-              value={pushCfg.pairingToken}
-              onChange={(e) =>
-                setPushCfg((p) => ({ ...p, pairingToken: e.target.value }))
-              }
-              placeholder="Nhập token bí mật bạn đã lưu trên Cloudflare"
-              disabled={pushCfg.enabled || pushBusy}
-              className="w-full rounded-xl bg-[#F7F5EF] border border-[#26382F]/15 px-3 py-2 disabled:opacity-60"
-            />
-          </div>
-        </div>
 
         {!pushCfg.enabled ? (
           <button
@@ -424,8 +476,8 @@ export function SettingsPage() {
         <div className="flex items-start gap-2 p-2.5 rounded-xl bg-[#B83B2A]/8 text-[11px] text-[#B83B2A]">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            Dữ liệu chỉ lưu trên thiết bị (IndexedDB). Nếu xóa dữ liệu Safari hoặc gỡ PWA,
-            dữ liệu có thể bị mất — hãy sao lưu định kỳ.
+            Ngoài đồng bộ theo tài khoản, bạn vẫn nên sao lưu JSON định kỳ để phòng trường
+            hợp cần khôi phục ngoại tuyến.
           </span>
         </div>
 

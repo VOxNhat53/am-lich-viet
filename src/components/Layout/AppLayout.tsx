@@ -1,5 +1,6 @@
 import { NavLink, Outlet } from "react-router-dom";
 import { CalendarDays, HeartHandshake, Bell, Settings } from "lucide-react";
+import { loadStoredSessionSync } from "../../features/auth/authService";
 
 const NAV_ITEMS = [
   { to: "/", label: "Lịch", icon: CalendarDays, end: true },
@@ -9,6 +10,8 @@ const NAV_ITEMS = [
 ] as const;
 
 export function AppLayout() {
+  const username = loadStoredSessionSync()?.user.username;
+
   return (
     <div className="min-h-dvh flex flex-col bg-[#F7F5EF] text-[#1E2B24]">
       <header className="sticky top-0 z-20 bg-[#26382F] text-[#F7F5EF] pt-safe pb-3 px-4 shadow-sm">
@@ -18,12 +21,14 @@ export function AppLayout() {
               Âm Lịch Việt
             </h1>
             <p className="text-[11px] text-[#D9C9A3]">
-              Giờ Việt Nam (UTC+7) · Lưu cục bộ trên thiết bị
+              Giờ Việt Nam (UTC+7) · Lịch cá nhân riêng biệt
             </p>
           </div>
-          <span className="text-xs px-2 py-0.5 rounded-full bg-white/10 text-[#F7F5EF]/90">
-            Offline PWA
-          </span>
+          {username && (
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-white/12 text-[#F7F5EF] font-medium">
+              @{username}
+            </span>
+          )}
         </div>
       </header>
 

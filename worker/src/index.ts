@@ -5,6 +5,14 @@ import {
   validateSyncPayload,
   verifyBearerToken,
 } from "./validation.ts";
+import {
+  generateSessionToken,
+  hashPassword,
+  normalizeUsername,
+  sha256Base64Url,
+  validatePassword,
+  verifyPassword,
+} from "./auth.ts";
 
 export interface Env {
   DB: D1Database;
@@ -17,6 +25,7 @@ export interface Env {
 
 interface SubscriptionRow {
   id: string;
+  user_id: string | null;
   endpoint: string;
   p256dh: string;
   auth: string;
@@ -31,6 +40,12 @@ interface DueReminderRow {
   endpoint: string;
   p256dh: string;
   auth: string;
+}
+
+interface AuthSession {
+  userId: string;
+  username: string;
+  tokenHash: string;
 }
 
 function jsonResponse(
@@ -53,6 +68,32 @@ function getVapidKeys(env: Env): VapidKeys {
     publicKey: env.VAPID_PUBLIC_KEY,
     privateKey: env.VAPID_PRIVATE_KEY,
   };
+}
+
+function extractBearer(authHeader: string | null): string | null {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+
+async function resolveUserSession(
+  request: Request,
+  env: Env
+): Promise<AuthSession | null> {
+  const token = extractBearer(request.headers.get("Authorization"));
+  if (!token) return null;
+  const tokenHash = await sha256Base64Url(token);
+  const row = await env.DB.prepare(
+    `SELECT s.token_hash, s.user_id, u.username
+     FROM sessions s
+     INNER JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`
+  )
+    .bind(tokenHash)
+    .first<{ token_hash: string; user_id: string; username: string }>();
+
+  if (!row) return null;
+  return { userId: row.user_id, username: row.username, tokenHash: row.token_hash };
 }
 
 async function sendWebPush(
@@ -105,7 +146,7 @@ export default {
       return new Response(null, { status: 204, headers: cors });
     }
 
-    // 1. Public endpoint: VAPID public key
+    // 1. Public: VAPID public key
     if (request.method === "GET" && url.pathname === "/api/vapid-public-key") {
       if (!env.VAPID_PUBLIC_KEY) {
         return jsonResponse({ error: "VAPID_PUBLIC_KEY not configured" }, 500, cors);
@@ -116,12 +157,181 @@ export default {
       });
     }
 
-    // All write / push APIs require exact PAIRING_TOKEN
-    if (!verifyBearerToken(request.headers.get("Authorization"), env.PAIRING_TOKEN)) {
+    // 2. Auth: Register new user account (returns permanent session token)
+    if (request.method === "POST" && url.pathname === "/api/auth/register") {
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Dữ liệu không hợp lệ" }, 400, cors);
+      }
+      const username = normalizeUsername(body.username);
+      const password = validatePassword(body.password);
+      if (!username) {
+        return jsonResponse(
+          { error: "Tên đăng nhập 3–32 ký tự, chỉ gồm chữ thường, số, ., _, -" },
+          400,
+          cors
+        );
+      }
+      if (!password) {
+        return jsonResponse({ error: "Mật khẩu phải từ 6 ký tự trở lên" }, 400, cors);
+      }
+
+      const existing = await env.DB.prepare("SELECT id FROM users WHERE username = ?")
+        .bind(username)
+        .first<{ id: string }>();
+      if (existing) {
+        return jsonResponse({ error: "Tên đăng nhập đã được sử dụng" }, 409, cors);
+      }
+
+      const userId = crypto.randomUUID();
+      const now = Date.now();
+      const { hash, salt } = await hashPassword(password);
+      const token = generateSessionToken();
+      const tokenHash = await sha256Base64Url(token);
+
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO users (id, username, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)"
+        ).bind(userId, username, hash, salt, now),
+        env.DB.prepare(
+          "INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)"
+        ).bind(tokenHash, userId, now),
+      ]);
+
+      return jsonResponse({ ok: true, token, user: { id: userId, username } }, 201, cors);
+    }
+
+    // 3. Auth: Login (returns permanent session token — never expires until explicit logout)
+    if (request.method === "POST" && url.pathname === "/api/auth/login") {
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Dữ liệu không hợp lệ" }, 400, cors);
+      }
+      const username = normalizeUsername(body.username);
+      const password = validatePassword(body.password);
+      if (!username || !password) {
+        return jsonResponse({ error: "Sai tên đăng nhập hoặc mật khẩu" }, 401, cors);
+      }
+
+      const user = await env.DB.prepare(
+        "SELECT id, username, password_hash, password_salt FROM users WHERE username = ?"
+      )
+        .bind(username)
+        .first<{ id: string; username: string; password_hash: string; password_salt: string }>();
+
+      if (!user || !(await verifyPassword(password, user.password_hash, user.password_salt))) {
+        return jsonResponse({ error: "Sai tên đăng nhập hoặc mật khẩu" }, 401, cors);
+      }
+
+      const token = generateSessionToken();
+      const tokenHash = await sha256Base64Url(token);
+      await env.DB.prepare(
+        "INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)"
+      )
+        .bind(tokenHash, user.id, Date.now())
+        .run();
+
+      return jsonResponse(
+        { ok: true, token, user: { id: user.id, username: user.username } },
+        200,
+        cors
+      );
+    }
+
+    // Resolve user session (or legacy PAIRING_TOKEN for push endpoints)
+    const session = await resolveUserSession(request, env);
+    const hasPairingToken = verifyBearerToken(
+      request.headers.get("Authorization"),
+      env.PAIRING_TOKEN
+    );
+
+    // 4. Auth: Current user info
+    if (request.method === "GET" && url.pathname === "/api/auth/me") {
+      if (!session) return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      return jsonResponse(
+        { ok: true, user: { id: session.userId, username: session.username } },
+        200,
+        cors
+      );
+    }
+
+    // 5. Auth: Explicit logout (only way a permanent session is revoked)
+    if (request.method === "POST" && url.pathname === "/api/auth/logout") {
+      if (session) {
+        await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?")
+          .bind(session.tokenHash)
+          .run();
+      }
+      return jsonResponse({ ok: true }, 200, cors);
+    }
+
+    // 6. Per-user Events: GET all events for logged-in user
+    if (request.method === "GET" && url.pathname === "/api/events") {
+      if (!session) return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      const { results } = await env.DB.prepare(
+        "SELECT data_json FROM user_events WHERE user_id = ? ORDER BY updated_at DESC"
+      )
+        .bind(session.userId)
+        .all<{ data_json: string }>();
+
+      const events = (results || [])
+        .map((r) => {
+          try {
+            return JSON.parse(r.data_json);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+
+      return jsonResponse({ ok: true, events }, 200, cors);
+    }
+
+    // 7. Per-user Events: PUT full sync snapshot for logged-in user
+    if (request.method === "PUT" && url.pathname === "/api/events") {
+      if (!session) return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      let body: { events?: unknown[] };
+      try {
+        body = (await request.json()) as { events?: unknown[] };
+      } catch {
+        return jsonResponse({ error: "Invalid JSON" }, 400, cors);
+      }
+      if (!Array.isArray(body.events) || body.events.length > 1000) {
+        return jsonResponse({ error: "Danh sách sự kiện không hợp lệ (tối đa 1000)" }, 400, cors);
+      }
+
+      const statements: D1PreparedStatement[] = [
+        env.DB.prepare("DELETE FROM user_events WHERE user_id = ?").bind(session.userId),
+      ];
+
+      const now = Date.now();
+      for (const item of body.events) {
+        if (!item || typeof item !== "object") continue;
+        const evt = item as Record<string, unknown>;
+        const id = typeof evt.id === "string" ? evt.id.trim() : "";
+        if (!id || id.length > 128) continue;
+        const updatedAt = typeof evt.updatedAt === "number" ? evt.updatedAt : now;
+        statements.push(
+          env.DB.prepare(
+            "INSERT INTO user_events (id, user_id, data_json, updated_at) VALUES (?, ?, ?, ?)"
+          ).bind(`${session.userId}:${id}`, session.userId, JSON.stringify(evt), updatedAt)
+        );
+      }
+
+      await env.DB.batch(statements);
+      return jsonResponse({ ok: true, count: statements.length - 1 }, 200, cors);
+    }
+
+    // Push endpoints accept EITHER a logged-in user session OR legacy PAIRING_TOKEN
+    if (!session && !hasPairingToken) {
       return jsonResponse({ error: "Unauthorized" }, 401, cors);
     }
 
-    // 2. Register push subscription
+    // 8. Register push subscription
     if (request.method === "POST" && url.pathname === "/api/subscribe") {
       let body: unknown;
       try {
@@ -142,19 +352,21 @@ export default {
 
       const now = Date.now();
       const subscriptionId = existing?.id ?? crypto.randomUUID();
+      const ownerUserId = session?.userId ?? null;
 
       if (existing) {
         await env.DB.prepare(
-          "UPDATE subscriptions SET p256dh = ?, auth = ?, active = 1 WHERE id = ?"
+          "UPDATE subscriptions SET user_id = ?, p256dh = ?, auth = ?, active = 1 WHERE id = ?"
         )
-          .bind(validated.data.keys.p256dh, validated.data.keys.auth, subscriptionId)
+          .bind(ownerUserId, validated.data.keys.p256dh, validated.data.keys.auth, subscriptionId)
           .run();
       } else {
         await env.DB.prepare(
-          "INSERT INTO subscriptions (id, endpoint, p256dh, auth, created_at, active) VALUES (?, ?, ?, ?, ?, 1)"
+          "INSERT INTO subscriptions (id, user_id, endpoint, p256dh, auth, created_at, active) VALUES (?, ?, ?, ?, ?, ?, 1)"
         )
           .bind(
             subscriptionId,
+            ownerUserId,
             validated.data.endpoint,
             validated.data.keys.p256dh,
             validated.data.keys.auth,
@@ -166,7 +378,7 @@ export default {
       return jsonResponse({ ok: true, subscriptionId }, 200, cors);
     }
 
-    // 3. Sync next-12-month reminders (replaces only pending reminders; never resends sent ones)
+    // 9. Sync next-12-month reminders
     if (request.method === "POST" && url.pathname === "/api/reminders/sync") {
       let body: unknown;
       try {
@@ -180,13 +392,16 @@ export default {
       }
 
       const sub = await env.DB.prepare(
-        "SELECT id FROM subscriptions WHERE id = ? AND active = 1"
+        "SELECT id, user_id FROM subscriptions WHERE id = ? AND active = 1"
       )
         .bind(validated.subscriptionId)
-        .first<{ id: string }>();
+        .first<{ id: string; user_id: string | null }>();
 
       if (!sub) {
         return jsonResponse({ error: "Active subscription not found" }, 404, cors);
+      }
+      if (session && sub.user_id && sub.user_id !== session.userId) {
+        return jsonResponse({ error: "Forbidden" }, 403, cors);
       }
 
       const now = Date.now();
@@ -197,7 +412,6 @@ export default {
       ];
 
       for (const item of validated.reminders) {
-        // INSERT OR IGNORE ensures an already-sent reminder with the same id is never re-queued
         statements.push(
           env.DB.prepare(
             "INSERT OR IGNORE INTO reminders (id, subscription_id, event_ref, scheduled_at, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)"
@@ -219,7 +433,7 @@ export default {
       );
     }
 
-    // 4. Send test push notification
+    // 10. Send test push notification
     if (request.method === "POST" && url.pathname === "/api/push/test") {
       let body: { subscriptionId?: string } = {};
       try {
@@ -232,7 +446,7 @@ export default {
       }
 
       const sub = await env.DB.prepare(
-        "SELECT id, endpoint, p256dh, auth, active FROM subscriptions WHERE id = ? AND active = 1"
+        "SELECT id, user_id, endpoint, p256dh, auth, active FROM subscriptions WHERE id = ? AND active = 1"
       )
         .bind(body.subscriptionId)
         .first<SubscriptionRow>();
@@ -240,10 +454,13 @@ export default {
       if (!sub) {
         return jsonResponse({ error: "Active subscription not found" }, 404, cors);
       }
+      if (session && sub.user_id && sub.user_id !== session.userId) {
+        return jsonResponse({ error: "Forbidden" }, 403, cors);
+      }
 
       const result = await sendWebPush(env, sub, {
         title: "Âm Lịch Việt",
-        body: "Kết nối thông báo thành công! Nội dung sự kiện cá nhân vẫn được giữ riêng tư trên thiết bị của bạn.",
+        body: "Kết nối thông báo thành công! Nội dung sự kiện cá nhân vẫn được giữ riêng tư theo tài khoản của bạn.",
         reminderId: `test-${Date.now()}`,
       });
 
@@ -265,7 +482,7 @@ export default {
       return jsonResponse({ ok: true }, 200, cors);
     }
 
-    // 5. Unsubscribe device
+    // 11. Unsubscribe device
     if (request.method === "POST" && url.pathname === "/api/unsubscribe") {
       let body: { subscriptionId?: string; endpoint?: string } = {};
       try {
@@ -313,7 +530,6 @@ export default {
     ctx.waitUntil(
       (async () => {
         for (const row of results) {
-          // Atomically claim the pending reminder so overlapping cron runs never send duplicates
           const claim = await env.DB.prepare(
             "UPDATE reminders SET status = 'sending' WHERE id = ? AND status = 'pending'"
           )
@@ -340,7 +556,6 @@ export default {
                 .bind(row.id)
                 .run();
             } else {
-              // Mark failed rather than looping forever; never log private user info
               await env.DB.prepare("UPDATE reminders SET status = 'failed' WHERE id = ?")
                 .bind(row.id)
                 .run();

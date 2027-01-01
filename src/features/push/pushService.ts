@@ -1,5 +1,10 @@
 import { db } from "../../database/db";
 import { getUpcomingReminders } from "../events/eventOccurrences";
+import {
+  getApiBaseUrl,
+  loadStoredSessionSync,
+  pushUserEventsToServer,
+} from "../auth/authService";
 import { subscribeToPush } from "./subscribe";
 
 const KEYS = {
@@ -29,8 +34,12 @@ async function setSetting(key: string, value: string): Promise<void> {
   await db.settings.put({ key, value });
 }
 
+function resolveBearerToken(manualPairingToken: string): string {
+  return loadStoredSessionSync()?.token || manualPairingToken.trim();
+}
+
 export async function getPushConfig(): Promise<PushConfigState> {
-  const envUrl = (import.meta.env.VITE_PUSH_API_URL as string | undefined) ?? "";
+  const defaultUrl = getApiBaseUrl();
   const [apiUrl, pairingToken, subscriptionId, enabled, needsSync, lastSyncedAt] =
     await Promise.all([
       getSetting(KEYS.apiUrl),
@@ -42,7 +51,7 @@ export async function getPushConfig(): Promise<PushConfigState> {
     ]);
 
   return {
-    apiUrl: apiUrl || envUrl,
+    apiUrl: apiUrl || defaultUrl,
     pairingToken,
     subscriptionId,
     enabled: enabled === "true" && Boolean(subscriptionId),
@@ -55,24 +64,24 @@ export async function getPushConfig(): Promise<PushConfigState> {
  * Must be called directly from a user button click (iOS Safari Web Push requirement).
  */
 export async function enablePushNotifications(
-  apiUrl: string,
-  pairingToken: string
+  apiUrl?: string,
+  pairingToken?: string
 ): Promise<{ subscriptionId: string; syncedCount: number }> {
-  const cleanUrl = apiUrl.trim().replace(/\/+$/, "");
-  const cleanToken = pairingToken.trim();
+  const cleanUrl = (apiUrl || getApiBaseUrl()).trim().replace(/\/+$/, "");
+  const authToken = resolveBearerToken(pairingToken || "");
   if (!cleanUrl || !cleanUrl.startsWith("https://")) {
     throw new Error("URL Cloudflare Worker phải bắt đầu bằng https://");
   }
-  if (!cleanToken) {
-    throw new Error("Vui lòng nhập PAIRING_TOKEN để ghép nối thiết bị.");
+  if (!authToken) {
+    throw new Error("Vui lòng đăng nhập tài khoản trước khi bật thông báo.");
   }
 
   const workerUrl = `${import.meta.env.BASE_URL}sw.js`;
-  const { subscriptionId } = await subscribeToPush(workerUrl, cleanUrl, cleanToken);
+  const { subscriptionId } = await subscribeToPush(workerUrl, cleanUrl, authToken);
 
   await Promise.all([
     setSetting(KEYS.apiUrl, cleanUrl),
-    setSetting(KEYS.pairingToken, cleanToken),
+    pairingToken ? setSetting(KEYS.pairingToken, pairingToken.trim()) : Promise.resolve(),
     setSetting(KEYS.subscriptionId, subscriptionId),
     setSetting(KEYS.enabled, "true"),
   ]);
@@ -83,11 +92,11 @@ export async function enablePushNotifications(
 
 /**
  * Sync next-12-month reminder timestamps to Cloudflare D1.
- * Privacy guarantee: ONLY sends { id, eventRef, scheduledAt } — never event titles or personal notes.
  */
 export async function syncRemindersToWorker(): Promise<number> {
   const cfg = await getPushConfig();
-  if (!cfg.enabled || !cfg.apiUrl || !cfg.pairingToken || !cfg.subscriptionId) {
+  const authToken = resolveBearerToken(cfg.pairingToken);
+  if (!cfg.enabled || !cfg.apiUrl || !authToken || !cfg.subscriptionId) {
     return 0;
   }
 
@@ -108,7 +117,7 @@ export async function syncRemindersToWorker(): Promise<number> {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${cfg.pairingToken}`,
+        Authorization: `Bearer ${authToken}`,
       },
       body: JSON.stringify({
         subscriptionId: cfg.subscriptionId,
@@ -133,12 +142,11 @@ export async function syncRemindersToWorker(): Promise<number> {
 }
 
 /**
- * Fire-and-forget sync after local CRUD/restore. Marks needsSync if offline.
+ * Fire-and-forget sync after local CRUD/restore: syncs BOTH per-user events and Web Push reminders.
  */
 export function schedulePushSyncAfterMutation(): void {
-  void syncRemindersToWorker().catch(() => {
-    // Offline or transient network error — already flagged in push_needs_sync for auto-retry
-  });
+  void pushUserEventsToServer().catch(() => {});
+  void syncRemindersToWorker().catch(() => {});
 }
 
 export async function flushPendingPushSync(): Promise<void> {
@@ -154,7 +162,8 @@ export async function flushPendingPushSync(): Promise<void> {
 
 export async function sendTestPush(): Promise<void> {
   const cfg = await getPushConfig();
-  if (!cfg.enabled || !cfg.apiUrl || !cfg.pairingToken || !cfg.subscriptionId) {
+  const authToken = resolveBearerToken(cfg.pairingToken);
+  if (!cfg.enabled || !cfg.apiUrl || !authToken || !cfg.subscriptionId) {
     throw new Error("Bạn chưa bật thông báo Web Push.");
   }
 
@@ -162,7 +171,7 @@ export async function sendTestPush(): Promise<void> {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${cfg.pairingToken}`,
+      Authorization: `Bearer ${authToken}`,
     },
     body: JSON.stringify({ subscriptionId: cfg.subscriptionId }),
   });
@@ -178,14 +187,15 @@ export async function sendTestPush(): Promise<void> {
 
 export async function disablePushNotifications(): Promise<void> {
   const cfg = await getPushConfig();
+  const authToken = resolveBearerToken(cfg.pairingToken);
 
-  if (cfg.apiUrl && cfg.pairingToken && cfg.subscriptionId) {
+  if (cfg.apiUrl && authToken && cfg.subscriptionId) {
     try {
       await fetch(`${cfg.apiUrl}/api/unsubscribe`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.pairingToken}`,
+          Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({ subscriptionId: cfg.subscriptionId }),
       });
