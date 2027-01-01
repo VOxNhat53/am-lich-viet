@@ -1,0 +1,210 @@
+import { db } from "../../database/db";
+import { getUpcomingReminders } from "../events/eventOccurrences";
+import { subscribeToPush } from "./subscribe";
+
+const KEYS = {
+  apiUrl: "push_api_url",
+  pairingToken: "push_pairing_token",
+  subscriptionId: "push_subscription_id",
+  enabled: "push_enabled",
+  needsSync: "push_needs_sync",
+  lastSyncedAt: "push_last_synced_at",
+} as const;
+
+export interface PushConfigState {
+  apiUrl: string;
+  pairingToken: string;
+  subscriptionId: string;
+  enabled: boolean;
+  needsSync: boolean;
+  lastSyncedAt: string;
+}
+
+async function getSetting(key: string): Promise<string> {
+  const row = await db.settings.get(key);
+  return row?.value ?? "";
+}
+
+async function setSetting(key: string, value: string): Promise<void> {
+  await db.settings.put({ key, value });
+}
+
+export async function getPushConfig(): Promise<PushConfigState> {
+  const envUrl = (import.meta.env.VITE_PUSH_API_URL as string | undefined) ?? "";
+  const [apiUrl, pairingToken, subscriptionId, enabled, needsSync, lastSyncedAt] =
+    await Promise.all([
+      getSetting(KEYS.apiUrl),
+      getSetting(KEYS.pairingToken),
+      getSetting(KEYS.subscriptionId),
+      getSetting(KEYS.enabled),
+      getSetting(KEYS.needsSync),
+      getSetting(KEYS.lastSyncedAt),
+    ]);
+
+  return {
+    apiUrl: apiUrl || envUrl,
+    pairingToken,
+    subscriptionId,
+    enabled: enabled === "true" && Boolean(subscriptionId),
+    needsSync: needsSync === "true",
+    lastSyncedAt,
+  };
+}
+
+/**
+ * Must be called directly from a user button click (iOS Safari Web Push requirement).
+ */
+export async function enablePushNotifications(
+  apiUrl: string,
+  pairingToken: string
+): Promise<{ subscriptionId: string; syncedCount: number }> {
+  const cleanUrl = apiUrl.trim().replace(/\/+$/, "");
+  const cleanToken = pairingToken.trim();
+  if (!cleanUrl || !cleanUrl.startsWith("https://")) {
+    throw new Error("URL Cloudflare Worker phải bắt đầu bằng https://");
+  }
+  if (!cleanToken) {
+    throw new Error("Vui lòng nhập PAIRING_TOKEN để ghép nối thiết bị.");
+  }
+
+  const workerUrl = `${import.meta.env.BASE_URL}sw.js`;
+  const { subscriptionId } = await subscribeToPush(workerUrl, cleanUrl, cleanToken);
+
+  await Promise.all([
+    setSetting(KEYS.apiUrl, cleanUrl),
+    setSetting(KEYS.pairingToken, cleanToken),
+    setSetting(KEYS.subscriptionId, subscriptionId),
+    setSetting(KEYS.enabled, "true"),
+  ]);
+
+  const syncedCount = await syncRemindersToWorker();
+  return { subscriptionId, syncedCount };
+}
+
+/**
+ * Sync next-12-month reminder timestamps to Cloudflare D1.
+ * Privacy guarantee: ONLY sends { id, eventRef, scheduledAt } — never event titles or personal notes.
+ */
+export async function syncRemindersToWorker(): Promise<number> {
+  const cfg = await getPushConfig();
+  if (!cfg.enabled || !cfg.apiUrl || !cfg.pairingToken || !cfg.subscriptionId) {
+    return 0;
+  }
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    await setSetting(KEYS.needsSync, "true");
+    return 0;
+  }
+
+  const events = await db.events.toArray();
+  const reminders = getUpcomingReminders(events, 12).map((r) => ({
+    id: r.id,
+    eventRef: r.eventRef,
+    scheduledAt: r.scheduledAtMs,
+  }));
+
+  try {
+    const res = await fetch(`${cfg.apiUrl}/api/reminders/sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.pairingToken}`,
+      },
+      body: JSON.stringify({
+        subscriptionId: cfg.subscriptionId,
+        reminders,
+      }),
+    });
+
+    if (!res.ok) {
+      await setSetting(KEYS.needsSync, "true");
+      throw new Error(`Đồng bộ lịch nhắc thất bại (HTTP ${res.status}).`);
+    }
+
+    await Promise.all([
+      setSetting(KEYS.needsSync, "false"),
+      setSetting(KEYS.lastSyncedAt, new Date().toISOString()),
+    ]);
+    return reminders.length;
+  } catch (err) {
+    await setSetting(KEYS.needsSync, "true");
+    throw err;
+  }
+}
+
+/**
+ * Fire-and-forget sync after local CRUD/restore. Marks needsSync if offline.
+ */
+export function schedulePushSyncAfterMutation(): void {
+  void syncRemindersToWorker().catch(() => {
+    // Offline or transient network error — already flagged in push_needs_sync for auto-retry
+  });
+}
+
+export async function flushPendingPushSync(): Promise<void> {
+  const cfg = await getPushConfig();
+  if (cfg.enabled && cfg.needsSync && navigator.onLine) {
+    try {
+      await syncRemindersToWorker();
+    } catch {
+      // Keep needsSync=true for next online event
+    }
+  }
+}
+
+export async function sendTestPush(): Promise<void> {
+  const cfg = await getPushConfig();
+  if (!cfg.enabled || !cfg.apiUrl || !cfg.pairingToken || !cfg.subscriptionId) {
+    throw new Error("Bạn chưa bật thông báo Web Push.");
+  }
+
+  const res = await fetch(`${cfg.apiUrl}/api/push/test`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${cfg.pairingToken}`,
+    },
+    body: JSON.stringify({ subscriptionId: cfg.subscriptionId }),
+  });
+
+  if (!res.ok) {
+    if (res.status === 410) {
+      await setSetting(KEYS.enabled, "false");
+      throw new Error("Đăng ký Push đã hết hạn. Vui lòng bật lại thông báo.");
+    }
+    throw new Error(`Gửi thông báo thử thất bại (HTTP ${res.status}).`);
+  }
+}
+
+export async function disablePushNotifications(): Promise<void> {
+  const cfg = await getPushConfig();
+
+  if (cfg.apiUrl && cfg.pairingToken && cfg.subscriptionId) {
+    try {
+      await fetch(`${cfg.apiUrl}/api/unsubscribe`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.pairingToken}`,
+        },
+        body: JSON.stringify({ subscriptionId: cfg.subscriptionId }),
+      });
+    } catch {
+      // Still unsubscribe locally even if offline
+    }
+  }
+
+  if ("serviceWorker" in navigator) {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = await reg?.pushManager.getSubscription();
+    if (sub) {
+      await sub.unsubscribe().catch(() => {});
+    }
+  }
+
+  await Promise.all([
+    setSetting(KEYS.enabled, "false"),
+    setSetting(KEYS.needsSync, "false"),
+    setSetting(KEYS.subscriptionId, ""),
+  ]);
+}

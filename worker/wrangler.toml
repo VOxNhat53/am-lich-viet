@@ -1,0 +1,14 @@
+name = "am-lich-viet-push"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "am-lich-viet-db"
+database_id = "22eaee01-1eee-40a5-9e8c-5f084d1a7e28"
+
+[vars]
+ALLOWED_ORIGIN = "https://voxnhat53.github.io"
+
+[triggers]
+crons = ["*/5 * * * *"]
