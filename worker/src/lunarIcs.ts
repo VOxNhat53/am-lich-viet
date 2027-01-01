@@ -1,6 +1,7 @@
 /**
  * Lightweight Vietnamese Lunar Engine (Hồ Ngọc Đức, UTC+7) + RFC 5545 Subscribed Calendar (.ics)
  * and Lock Screen Widget JSON generator for Cloudflare Worker.
+ * Merges Vietnamese holidays with user events (chronological, user event wins same-day ties).
  */
 
 export interface SolarDate {
@@ -31,6 +32,40 @@ export interface StoredEvent {
   remindTime?: string;
   notes?: string;
 }
+
+interface HolidayDef {
+  id: string;
+  name: string;
+  calendarType: "solar" | "lunar";
+  day: number;
+  month: number;
+  day30Policy?: "last_day" | "skip";
+}
+
+const VIETNAM_HOLIDAYS: readonly HolidayDef[] = [
+  { id: "dl-tet-duong", name: "Tết Dương lịch", calendarType: "solar", day: 1, month: 1 },
+  { id: "dl-valentine", name: "Lễ Tình nhân", calendarType: "solar", day: 14, month: 2 },
+  { id: "dl-quoc-te-phu-nu", name: "Quốc tế Phụ nữ", calendarType: "solar", day: 8, month: 3 },
+  { id: "dl-giai-phong", name: "Ngày Giải phóng miền Nam", calendarType: "solar", day: 30, month: 4 },
+  { id: "dl-lao-dong", name: "Quốc tế Lao động", calendarType: "solar", day: 1, month: 5 },
+  { id: "dl-quoc-te-thieu-nhi", name: "Quốc tế Thiếu nhi", calendarType: "solar", day: 1, month: 6 },
+  { id: "dl-quoc-khanh", name: "Quốc khánh Việt Nam", calendarType: "solar", day: 2, month: 9 },
+  { id: "dl-phu-nu-vn", name: "Ngày Phụ nữ Việt Nam", calendarType: "solar", day: 20, month: 10 },
+  { id: "dl-nha-giao-vn", name: "Ngày Nhà giáo Việt Nam", calendarType: "solar", day: 20, month: 11 },
+  { id: "dl-giang-sinh", name: "Lễ Giáng sinh", calendarType: "solar", day: 25, month: 12 },
+  { id: "al-tet-1", name: "Mùng 1 Tết Nguyên Đán", calendarType: "lunar", day: 1, month: 1 },
+  { id: "al-tet-2", name: "Mùng 2 Tết Nguyên Đán", calendarType: "lunar", day: 2, month: 1 },
+  { id: "al-tet-3", name: "Mùng 3 Tết Nguyên Đán", calendarType: "lunar", day: 3, month: 1 },
+  { id: "al-ram-thang-gieng", name: "Tết Nguyên Tiêu (Rằm tháng Giêng)", calendarType: "lunar", day: 15, month: 1 },
+  { id: "al-han-thuc", name: "Tết Hàn Thực", calendarType: "lunar", day: 3, month: 3 },
+  { id: "al-gio-to", name: "Giỗ Tổ Hùng Vương", calendarType: "lunar", day: 10, month: 3 },
+  { id: "al-phat-dan", name: "Lễ Phật Đản", calendarType: "lunar", day: 15, month: 4 },
+  { id: "al-doan-ngo", name: "Tết Đoan Ngọ", calendarType: "lunar", day: 5, month: 5 },
+  { id: "al-vu-lan", name: "Lễ Vu Lan (Rằm tháng 7)", calendarType: "lunar", day: 15, month: 7 },
+  { id: "al-trung-thu", name: "Tết Trung Thu", calendarType: "lunar", day: 15, month: 8 },
+  { id: "al-ong-tao", name: "Ông Công Ông Táo", calendarType: "lunar", day: 23, month: 12 },
+  { id: "al-tat-nien", name: "Giao thừa / Tất niên", calendarType: "lunar", day: 30, month: 12, day30Policy: "last_day" },
+];
 
 const PI = Math.PI;
 const TZ = 7;
@@ -244,20 +279,21 @@ function fmtUtc(ms: number): string {
 }
 
 export interface ResolvedOccurrence {
+  source: "user" | "holiday";
   event: StoredEvent;
   solar: SolarDate;
   lunar: LunarDate;
   daysUntil: number;
 }
 
-export function resolveUpcomingOccurrences(
+function expandEventList(
   events: StoredEvent[],
-  now: Date = new Date(),
-  yearsAhead: number = 2
+  source: "user" | "holiday",
+  today: SolarDate,
+  todayJd: number,
+  endJd: number,
+  yearsAhead: number
 ): ResolvedOccurrence[] {
-  const today = getTodayVietnam(now);
-  const todayJd = jdFromDate(today.day, today.month, today.year);
-  const endJd = todayJd + yearsAhead * 366;
   const results: ResolvedOccurrence[] = [];
 
   for (const evt of events) {
@@ -274,6 +310,7 @@ export function resolveUpcomingOccurrences(
         if (jd < todayJd || jd > endJd) continue;
         const solar: SolarDate = { day: evt.day, month: evt.month, year: y };
         results.push({
+          source,
           event: evt,
           solar,
           lunar: convertSolar2Lunar(solar.day, solar.month, solar.year),
@@ -294,6 +331,7 @@ export function resolveUpcomingOccurrences(
         const jd = jdFromDate(solar.day, solar.month, solar.year);
         if (jd < todayJd || jd > endJd) continue;
         results.push({
+          source,
           event: evt,
           solar,
           lunar: { day: effDay, month: evt.month, year: ly, isLeap: Boolean(evt.isLeapMonth) },
@@ -303,20 +341,73 @@ export function resolveUpcomingOccurrences(
     }
   }
 
-  results.sort((a, b) => a.daysUntil - b.daysUntil);
   return results;
 }
 
 /**
- * Build a live subscribed RFC 5545 .ics calendar feed optimized for iPhone Lock Screen Calendar Widget.
+ * Merge user events + Vietnamese holidays chronologically.
+ * When both fall on the exact same solar date, user events ALWAYS sort first.
+ */
+export function resolveUpcomingOccurrences(
+  userEvents: StoredEvent[],
+  now: Date = new Date(),
+  yearsAhead: number = 2
+): ResolvedOccurrence[] {
+  const today = getTodayVietnam(now);
+  const todayJd = jdFromDate(today.day, today.month, today.year);
+  const endJd = todayJd + yearsAhead * 366;
+
+  const holidayEvents: StoredEvent[] = VIETNAM_HOLIDAYS.map((h) => ({
+    id: `holiday-${h.id}`,
+    title: h.name,
+    calendarType: h.calendarType,
+    day: h.day,
+    month: h.month,
+    day30Policy: h.day30Policy ?? "last_day",
+    repeatYearly: true,
+  }));
+
+  const merged = [
+    ...expandEventList(userEvents, "user", today, todayJd, endJd, yearsAhead),
+    ...expandEventList(holidayEvents, "holiday", today, todayJd, endJd, yearsAhead),
+  ];
+
+  merged.sort((a, b) => {
+    if (a.daysUntil !== b.daysUntil) return a.daysUntil - b.daysUntil;
+    if (a.source !== b.source) return a.source === "user" ? -1 : 1;
+    return a.event.title.localeCompare(b.event.title);
+  });
+
+  return merged;
+}
+
+/**
+ * Build a live subscribed RFC 5545 .ics calendar feed for the iPhone Lock Screen Calendar Widget.
+ * - Includes both user events and Vietnamese holidays.
+ * - On same-day collisions, omits the holiday VEVENT and notes it inside the user event description
+ *   so iPhone's "Up Next" Lock Screen Widget ALWAYS prioritizes the user's event.
+ * - Omits VALARM so push notifications stay strictly controlled by the app's own reminder schedule.
  */
 export function buildSubscribedIcsFeed(
   username: string,
   events: StoredEvent[],
   now: Date = new Date()
 ): string {
-  const occurrences = resolveUpcomingOccurrences(events, now, 2);
+  const merged = resolveUpcomingOccurrences(events, now, 2);
   const dtstamp = fmtUtc(now.getTime());
+
+  const userDateKeys = new Set<string>();
+  const holidaysByDate = new Map<string, string[]>();
+  for (const occ of merged) {
+    const key = fmtDate(occ.solar);
+    if (occ.source === "user") {
+      userDateKeys.add(key);
+    } else {
+      const list = holidaysByDate.get(key) ?? [];
+      list.push(occ.event.title);
+      holidaysByDate.set(key, list);
+    }
+  }
 
   const lines: string[] = [
     "BEGIN:VCALENDAR",
@@ -339,33 +430,39 @@ export function buildSubscribedIcsFeed(
     "END:VTIMEZONE",
   ];
 
-  for (const occ of occurrences) {
+  for (const occ of merged) {
+    const dateKey = fmtDate(occ.solar);
+    // Guarantee user event wins on the Lock Screen Widget when overlapping a Vietnam holiday
+    if (occ.source === "holiday" && userDateKeys.has(dateKey)) {
+      continue;
+    }
+
     const nextDay = jdToDate(jdFromDate(occ.solar.day, occ.solar.month, occ.solar.year) + 1);
     const lunarTag =
       occ.event.calendarType === "lunar"
         ? ` (${occ.lunar.day}/${occ.lunar.month}${occ.lunar.isLeap ? "N" : ""} ÂL)`
         : "";
     const summary = `${occ.event.title}${lunarTag}`;
+
+    const sameDayHolidays = occ.source === "user" ? holidaysByDate.get(dateKey) : undefined;
     const descParts = [
       occ.event.calendarType === "lunar"
         ? `Âm lịch: ${occ.lunar.day}/${occ.lunar.month}/${occ.lunar.year}${occ.lunar.isLeap ? " (nhuận)" : ""}`
         : `Dương lịch: ${occ.solar.day}/${occ.solar.month}/${occ.solar.year}`,
+      sameDayHolidays && sameDayHolidays.length > 0
+        ? `Trùng ngày lễ VN: ${sameDayHolidays.join(", ")}`
+        : "",
       occ.event.notes?.trim() ? `Ghi chú: ${occ.event.notes.trim()}` : "",
     ].filter(Boolean);
 
     lines.push(
       "BEGIN:VEVENT",
-      `UID:am-lich-viet-live-${occ.event.id}-${fmtDate(occ.solar)}@amlichviet.local`,
+      `UID:am-lich-viet-live-${occ.event.id}-${dateKey}@amlichviet.local`,
       `DTSTAMP:${dtstamp}`,
-      `DTSTART;VALUE=DATE:${fmtDate(occ.solar)}`,
+      `DTSTART;VALUE=DATE:${dateKey}`,
       `DTEND;VALUE=DATE:${fmtDate(nextDay)}`,
       `SUMMARY:${escapeIcs(summary)}`,
       `DESCRIPTION:${escapeIcs(descParts.join("\n"))}`,
-      "BEGIN:VALARM",
-      "ACTION:DISPLAY",
-      `DESCRIPTION:${escapeIcs(summary)}`,
-      "TRIGGER:-PT17H",
-      "END:VALARM",
       "END:VEVENT"
     );
   }
@@ -390,6 +487,7 @@ export function buildWidgetJson(
     todayLunar,
     nextEvent: next
       ? {
+          source: next.source,
           title: next.event.title,
           calendarType: next.event.calendarType,
           solar: next.solar,
