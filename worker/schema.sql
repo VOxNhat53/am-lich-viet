@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS reminders (
   subscription_id TEXT NOT NULL,
   event_ref TEXT NOT NULL,
   scheduled_at INTEGER NOT NULL,
+  body TEXT,
   status TEXT NOT NULL DEFAULT 'pending',
   created_at INTEGER NOT NULL,
   FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)

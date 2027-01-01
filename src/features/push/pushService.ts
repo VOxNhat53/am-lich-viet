@@ -110,6 +110,7 @@ export async function syncRemindersToWorker(): Promise<number> {
     id: r.id,
     eventRef: r.eventRef,
     scheduledAt: r.scheduledAtMs,
+    body: r.notificationBody,
   }));
 
   try {

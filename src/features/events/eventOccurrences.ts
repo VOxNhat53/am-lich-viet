@@ -30,6 +30,8 @@ export interface ReminderInstance {
   /** UTC epoch milliseconds corresponding to remindSolar + remindTime in Asia/Ho_Chi_Minh */
   scheduledAtMs: number;
   daysBefore: number;
+  /** Human-readable lock-screen reminder text */
+  notificationBody: string;
 }
 
 function isValidSolarDate(day: number, month: number, year: number): boolean {
@@ -171,6 +173,12 @@ export function getUpcomingReminders(
         occ.event.remindTime || "07:00"
       );
       if (scheduledAtMs < nowMs - 60_000) continue;
+      const dateDetail =
+        occ.event.calendarType === "lunar"
+          ? `${occ.solar.day}/${occ.solar.month} DL · ${occ.lunar.day}/${occ.lunar.month}${occ.lunar.isLeap ? "N" : ""} ÂL`
+          : `${occ.solar.day}/${occ.solar.month} DL`;
+      const prefix =
+        daysBefore === 0 ? "Hôm nay" : `Còn ${daysBefore} ngày`;
       reminders.push({
         id: `${occ.event.id}:${formatSolarKey(occ.solar)}:d${daysBefore}`,
         eventRef: occ.event.id,
@@ -180,6 +188,7 @@ export function getUpcomingReminders(
         remindTime: occ.event.remindTime || "07:00",
         scheduledAtMs,
         daysBefore,
+        notificationBody: `${prefix}: ${occ.event.title} (${dateDetail})`,
       });
     }
   }

@@ -25,6 +25,7 @@ export interface SyncReminderItem {
   id: string;
   eventRef: string;
   scheduledAt: number;
+  body?: string;
 }
 
 /**
@@ -102,7 +103,11 @@ export function validateSyncPayload(
     if (!Number.isFinite(scheduledAt) || scheduledAt <= 0) {
       return { ok: false, error: "Invalid scheduledAt timestamp" };
     }
-    reminders.push({ id, eventRef, scheduledAt: Math.trunc(scheduledAt) });
+    const body =
+      typeof r.body === "string" && r.body.trim().length > 0
+        ? r.body.trim().slice(0, 240)
+        : undefined;
+    reminders.push({ id, eventRef, scheduledAt: Math.trunc(scheduledAt), body });
   }
 
   return { ok: true, subscriptionId, reminders };

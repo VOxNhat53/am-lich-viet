@@ -37,6 +37,7 @@ interface DueReminderRow {
   subscription_id: string;
   event_ref: string;
   scheduled_at: number;
+  body: string | null;
   endpoint: string;
   p256dh: string;
   auth: string;
@@ -114,7 +115,7 @@ async function sendWebPush(
     data: JSON.stringify(payloadData),
     options: {
       ttl: 60 * 60 * 12,
-      urgency: "normal",
+      urgency: "high",
     },
   };
 
@@ -414,12 +415,13 @@ export default {
       for (const item of validated.reminders) {
         statements.push(
           env.DB.prepare(
-            "INSERT OR IGNORE INTO reminders (id, subscription_id, event_ref, scheduled_at, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)"
+            "INSERT OR IGNORE INTO reminders (id, subscription_id, event_ref, scheduled_at, body, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)"
           ).bind(
             `${validated.subscriptionId}:${item.id}`,
             validated.subscriptionId,
             item.eventRef,
             item.scheduledAt,
+            item.body ?? null,
             now
           )
         );
@@ -459,8 +461,8 @@ export default {
       }
 
       const result = await sendWebPush(env, sub, {
-        title: "Âm Lịch Việt",
-        body: "Kết nối thông báo thành công! Nội dung sự kiện cá nhân vẫn được giữ riêng tư theo tài khoản của bạn.",
+        title: "Âm Lịch Việt · Nhắc lịch",
+        body: "Thông báo mẫu màn hình khóa: Sự kiện sắp tới của bạn sẽ hiển thị trực tiếp tại đây.",
         reminderId: `test-${Date.now()}`,
       });
 
@@ -515,7 +517,7 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const now = Date.now();
     const { results } = await env.DB.prepare(
-      `SELECT r.id, r.subscription_id, r.event_ref, r.scheduled_at, s.endpoint, s.p256dh, s.auth
+      `SELECT r.id, r.subscription_id, r.event_ref, r.scheduled_at, r.body, s.endpoint, s.p256dh, s.auth
        FROM reminders r
        INNER JOIN subscriptions s ON s.id = r.subscription_id
        WHERE r.status = 'pending' AND s.active = 1 AND r.scheduled_at <= ?
@@ -540,8 +542,10 @@ export default {
 
           try {
             const res = await sendWebPush(env, row, {
-              title: "Âm Lịch Việt",
-              body: "Hôm nay bạn có một ngày cần ghi nhớ. Mở Âm Lịch Việt để xem chi tiết.",
+              title: "Âm Lịch Việt · Nhắc lịch",
+              body:
+                row.body ||
+                "Hôm nay bạn có một ngày cần ghi nhớ. Mở Âm Lịch Việt để xem chi tiết.",
               reminderId: row.id,
               eventRef: row.event_ref,
             });

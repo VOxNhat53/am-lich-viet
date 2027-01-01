@@ -338,8 +338,15 @@ export function SettingsPage() {
 
         <p className="text-[11px] text-[#1E2B24]/65 leading-relaxed">
           Tự động xác thực theo tài khoản <strong>@{session?.user.username}</strong> —
-          chỉ gửi mã sự kiện và thời điểm nhắc (12 tháng tới) cho riêng bạn.
+          hiển thị trực tiếp tên sự kiện sắp tới trên màn hình khóa.
         </p>
+
+        <div className="p-2.5 rounded-xl bg-[#F7F5EF] border border-[#26382F]/10 text-[11px] text-[#1E2B24]/75 leading-relaxed">
+          <strong>Xem trên màn hình khóa không cần Face ID (iPhone):</strong> Vào{" "}
+          <em>Cài đặt → Thông báo → Âm Lịch Việt</em> → bật{" "}
+          <em>Màn hình khóa</em> và chọn{" "}
+          <em>Hiển thị bản xem trước → Luôn luôn</em>.
+        </div>
 
         {!pushCfg.enabled ? (
           <button
